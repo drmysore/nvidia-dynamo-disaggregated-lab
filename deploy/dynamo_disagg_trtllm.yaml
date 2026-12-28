@@ -1,0 +1,133 @@
+# Production NVIDIA Dynamo v1.8 Kubernetes Manifest
+# Disaggregated TensorRT-LLM Prefill + Decode with KV-Aware Radix Router,
+# Layer-Wise Pipelined NIXL KV Transfer Plane, and Dynamic SLA Planner.
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: dynamo-qwen32b-disagg-trtllm
+  namespace: dynamo-serving
+  labels:
+    app.kubernetes.io/name: nvidia-dynamo
+    app.kubernetes.io/version: "1.8.0"
+    dynamo.nvidia.com/topology: disaggregated-homogeneous
+spec:
+  backendFramework: trtllm
+  pvcs:
+    - name: model-cache
+      create: false
+  envs:
+    - name: HF_MODEL_ID
+      value: "Qwen/Qwen2.5-32B-Instruct-FP8"
+    - name: DYN_KV_ROUTER_MODE
+      value: "kv_aware_radix"
+    - name: DYN_NIXL_TRANSFER_MODE
+      value: "layer_pipelined"
+    - name: DYN_NIXL_TRANSPORT
+      value: "ucx_rdma_nvlink"
+    - name: NIXL_ENABLE_HOST_OFFLOAD
+      value: "true"
+  services:
+    Frontend:
+      dynamoNamespace: qwen32b-disagg
+      componentType: frontend
+      replicas: 2
+      extraPodSpec:
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.frontend"
+            - "--http-port=8000"
+            - "--router-mode=kv"
+            - "--kv-overlap-score-weight=1.0"
+            - "--kv-active-load-weight=0.85"
+            - "--kv-block-size=16"
+          ports:
+            - name: http
+              containerPort: 8000
+          resources:
+            requests:
+              cpu: "4"
+              memory: "8Gi"
+
+    SLAPlanner:
+      dynamoNamespace: qwen32b-disagg
+      componentType: planner
+      replicas: 1
+      extraPodSpec:
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.planner.sla"
+            - "--ttft-p95-slo-ms=450"
+            - "--itl-p95-slo-ms=35"
+            - "--eval-interval-s=4"
+            - "--min-prefill-workers=1"
+            - "--min-decode-workers=1"
+            - "--enable-warm-role-switch=true"
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+
+    TRTLLMPrefillWorker:
+      dynamoNamespace: qwen32b-disagg
+      componentType: worker
+      subComponentType: prefill
+      replicas: 2
+      resources:
+        limits:
+          gpu: "1"
+          rdma/ib: "1"
+      extraPodSpec:
+        nodeSelector:
+          nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.trtllm"
+            - "--model-path=/models/Qwen2.5-32B-Instruct-FP8"
+            - "--disaggregation-mode=prefill"
+            - "--disaggregation-strategy=prefill_first"
+            - "--kv-transfer-backend=nixl"
+            - "--nixl-layer-wise-pipeline=true"
+            - "--publish-events-and-metrics"
+            - "--kv-host-offload-gb=128"
+            - "--max-batch-size=16"
+            - "--max-num-tokens=16384"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+
+    TRTLLMDecodeWorker:
+      dynamoNamespace: qwen32b-disagg
+      componentType: worker
+      subComponentType: decode
+      replicas: 2
+      resources:
+        limits:
+          gpu: "1"
+          rdma/ib: "1"
+      extraPodSpec:
+        nodeSelector:
+          nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.trtllm"
+            - "--model-path=/models/Qwen2.5-32B-Instruct-FP8"
+            - "--disaggregation-mode=decode"
+            - "--kv-transfer-backend=nixl"
+            - "--nixl-layer-wise-pipeline=true"
+            - "--max-batch-size=64"
+            - "--free-gpu-memory-fraction=0.90"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models

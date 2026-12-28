@@ -1,0 +1,94 @@
+# Production NVIDIA Dynamo v1.8 Heterogeneous Cluster Manifest
+# Pairs compute-dense H100 SXM5 Prefill workers with cost-efficient A100 80GB Decode workers
+# over InfiniBand RDMA + NIXL layer-wise pipelined KV transfer and KV-Aware Smart Routing.
+apiVersion: nvidia.com/v1alpha1
+kind: DynamoGraphDeployment
+metadata:
+  name: dynamo-qwen32b-hetero-vllm
+  namespace: dynamo-serving
+  labels:
+    app.kubernetes.io/name: nvidia-dynamo
+    app.kubernetes.io/version: "1.8.0"
+    dynamo.nvidia.com/topology: disaggregated-heterogeneous
+spec:
+  backendFramework: vllm
+  envs:
+    - name: VLLM_KV_CONNECTOR
+      value: "NixlConnector"
+    - name: NIXL_TRANSPORT
+      value: "UCX_IB_NDR"
+    - name: NIXL_LAYER_PIPELINE
+      value: "1"
+    - name: DYN_ROUTER_ALPHA
+      value: "1.0"
+    - name: DYN_ROUTER_BETA
+      value: "0.85"
+  services:
+    Frontend:
+      dynamoNamespace: qwen32b-hetero
+      componentType: frontend
+      replicas: 2
+      extraPodSpec:
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.frontend"
+            - "--http-port=8000"
+            - "--router-mode=kv"
+            - "--kv-block-size=16"
+          ports:
+            - name: http
+              containerPort: 8000
+
+    VLLMH100PrefillWorker:
+      dynamoNamespace: qwen32b-hetero
+      componentType: worker
+      subComponentType: prefill
+      replicas: 2
+      resources:
+        limits:
+          gpu: "1"
+          rdma/ib: "1"
+      extraPodSpec:
+        nodeSelector:
+          nvidia.com/gpu.product: NVIDIA-H100-80GB-HBM3
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.vllm"
+            - "--model=Qwen/Qwen2.5-32B-Instruct-FP8"
+            - "--quantization=fp8"
+            - "--is-prefill-worker"
+            - "--enable-prefix-caching"
+            - "--kv-transfer-config={\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_producer\",\"kv_buffer_device\":\"cuda\",\"layer_pipelined\":true}"
+            - "--swap-space=64"
+            - "--gpu-memory-utilization=0.90"
+
+    VLLMA100DecodeWorker:
+      dynamoNamespace: qwen32b-hetero
+      componentType: worker
+      subComponentType: decode
+      replicas: 2
+      resources:
+        limits:
+          gpu: "1"
+          rdma/ib: "1"
+      extraPodSpec:
+        nodeSelector:
+          nvidia.com/gpu.product: NVIDIA-A100-SXM4-80GB
+        mainContainer:
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+          args:
+            - "python3"
+            - "-m"
+            - "dynamo.vllm"
+            - "--model=Qwen/Qwen2.5-32B-Instruct-FP8"
+            - "--quantization=marlin"
+            - "--is-decode-worker"
+            - "--kv-transfer-config={\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_consumer\",\"kv_buffer_device\":\"cuda\",\"layer_pipelined\":true}"
+            - "--gpu-memory-utilization=0.92"
+            - "--max-num-seqs=64"
